@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -130,6 +131,11 @@ struct SequenceState {
     // Set by setForceWordContinuation; consumed (and cleared) when the next seed token is sampled.
     bool force_word_continuation = false;
 
+    // Set by setBannedSeedToken; masked from the next seed sample only, then cleared. Lets a caller
+    // whose first attempt opened with an unusable token (a misspelled word at the caret, or an
+    // immediate end of generation) retry the same prompt with that opening ruled out.
+    llama_token banned_seed_token = -1;
+
     // Whether computeLogprob runs for this sequence's tokens. Defaults to true (the historical
     // behavior) so existing callers keep getting real log-probabilities; callers whose confidence
     // gate is disabled opt out via setComputeLogprob to skip two O(vocab) passes per token.
@@ -209,9 +215,10 @@ struct CotabbyInferenceEngine::Impl {
 
     // Hard-constrain only the short replay prefix. A compatible token may finish the typed
     // prefix and include new letters, or may cover only its first bytes (byte fallback).
-    bool maskCompletionPrefix(const SequenceState& seq, int logits_row) const {
+    bool maskCompletionPrefix(const SequenceState& seq, int logits_row, llama_token avoided = -1) const {
         if (seq.completion_prefix.empty()) return true;
-        const auto allowed = healing_vocabulary.matchingTokens(seq.completion_prefix.remaining(), seq.single_line);
+        const auto allowed = healing_vocabulary.matchingTokens(
+            seq.completion_prefix.remaining(), seq.single_line, avoided);
         if (allowed.empty()) return false;
         float* logits = llama_get_logits_ith(shared_ctx, logits_row);
         if (!logits) return false;
@@ -430,6 +437,15 @@ struct CotabbyInferenceEngine::Impl {
             }
         }
         healing_vocabulary.reset(std::move(healing_entries));
+    }
+
+    // Masks one token in the logits row so it cannot be sampled next (a retry's banned opening).
+    void maskToken(llama_token token, int logits_row) {
+        if (!shared_ctx || !vocab) return;
+        if (token < 0 || token >= llama_vocab_n_tokens(vocab)) return;
+        float* logits = llama_get_logits_ith(shared_ctx, logits_row);
+        if (!logits) return;
+        logits[token] = -INFINITY;
     }
 
     // Masks every "starts a new word" token (decoded text begins with whitespace) in the logits
@@ -687,25 +703,76 @@ void CotabbyInferenceEngine::destroySequence(int32_t sequence_id) {
 // Tokenization
 // ---------------------------------------------------------------------------
 
+// `parse_special` decides whether control-token text ("<end_of_turn>") becomes its special id.
+static std::vector<int32_t> tokenizeTextImpl(const llama_vocab* vocab, const char* text,
+                                             int text_length, bool parse_special);
+
 std::vector<int32_t> CotabbyInferenceEngine::tokenize(const char* text,
                                                      int text_length) const {
-    if (!impl_->vocab || !text || text_length <= 0) {
+    if (!impl_) return {};
+    return tokenizeTextImpl(impl_->vocab, text, text_length, false);
+}
+
+std::vector<int32_t> CotabbyInferenceEngine::tokenizeParsingSpecial(const char* text,
+                                                                    int text_length) const {
+    if (!impl_) return {};
+    return tokenizeTextImpl(impl_->vocab, text, text_length, true);
+}
+
+std::vector<uint8_t> CotabbyInferenceEngine::applyChatTemplate(const uint8_t* messages, int length) const {
+    if (!impl_ || !impl_->model || !messages || length <= 0) return {};
+    const char* tmpl = llama_model_chat_template(impl_->model, nullptr);
+    if (!tmpl) return {};
+
+    // Split "role\0content\0..." into owned strings; a trailing role without content is dropped.
+    std::vector<std::string> parts;
+    const char* cursor = reinterpret_cast<const char*>(messages);
+    const char* end = cursor + length;
+    while (cursor < end) {
+        const char* stop = static_cast<const char*>(memchr(cursor, '\0', end - cursor));
+        if (!stop) stop = end;
+        parts.emplace_back(cursor, stop - cursor);
+        cursor = stop + 1;
+    }
+    std::vector<llama_chat_message> chat;
+    for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+        chat.push_back({parts[i].c_str(), parts[i + 1].c_str()});
+    }
+    if (chat.empty()) return {};
+
+    std::vector<char> buffer(4096);
+    int32_t needed = llama_chat_apply_template(tmpl, chat.data(), chat.size(), true,
+                                               buffer.data(), static_cast<int32_t>(buffer.size()));
+    if (needed < 0) return {};
+    if (needed > static_cast<int32_t>(buffer.size())) {
+        buffer.resize(needed);
+        needed = llama_chat_apply_template(tmpl, chat.data(), chat.size(), true,
+                                           buffer.data(), static_cast<int32_t>(buffer.size()));
+        if (needed < 0) return {};
+    }
+    return {reinterpret_cast<const uint8_t*>(buffer.data()),
+            reinterpret_cast<const uint8_t*>(buffer.data()) + needed};
+}
+
+static std::vector<int32_t> tokenizeTextImpl(const llama_vocab* vocab, const char* text,
+                                             int text_length, bool parse_special) {
+    if (!vocab || !text || text_length <= 0) {
         return {};
     }
 
-    const bool add_bos = llama_vocab_get_add_bos(impl_->vocab);
+    const bool add_bos = llama_vocab_get_add_bos(vocab);
     int capacity = text_length + 8;
 
     while (true) {
         std::vector<int32_t> tokens(capacity);
         int n = llama_tokenize(
-            impl_->vocab,
+            vocab,
             text,
             static_cast<int32_t>(text_length),
             tokens.data(),
             static_cast<int32_t>(capacity),
             add_bos,
-            false
+            parse_special
         );
 
         if (n > 0) {
@@ -820,10 +887,16 @@ EngineStatus CotabbyInferenceEngine::decodePrompt(int32_t sequence_id,
     // tokens for this seed only so the completion continues the current word instead of starting
     // a new one. The flag clears after this single token.
     const bool healing = !seq->completion_prefix.empty();
-    if (healing && !impl_->maskCompletionPrefix(*seq, -1)) return EngineStatus::error;
+    if (healing && !impl_->maskCompletionPrefix(*seq, -1, seq->banned_seed_token)) return EngineStatus::error;
     if (!healing && seq->force_word_continuation) {
         impl_->maskNewWordStarts(-1);
         seq->force_word_continuation = false;
+    }
+    // While healing, the prefix mask above has already applied the ban as far as the typed bytes
+    // allow. Masking it again could leave no token at all and fail the decode.
+    if (seq->banned_seed_token >= 0) {
+        if (!healing) impl_->maskToken(seq->banned_seed_token, -1);
+        seq->banned_seed_token = -1;
     }
 
     // Seed sample: take one token from the prompt's final logits row. The seed will be returned by
@@ -1053,6 +1126,14 @@ void CotabbyInferenceEngine::setForceWordContinuation(int32_t sequence_id, bool 
     SequenceState* seq = impl_->findSequence(sequence_id);
     if (seq) {
         seq->force_word_continuation = enabled;
+    }
+}
+
+void CotabbyInferenceEngine::setBannedSeedToken(int32_t sequence_id, int32_t token) {
+    if (!impl_) return;
+    SequenceState* seq = impl_->findSequence(sequence_id);
+    if (seq) {
+        seq->banned_seed_token = token;
     }
 }
 
