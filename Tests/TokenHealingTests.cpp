@@ -42,6 +42,13 @@ int main() {
     // available, or all logits become -infinity before the sampler can complete the replay.
     assert(sorted(line_breaks.matchingTokens("foo", true)) == std::vector<int32_t>({31}));
     assert(sorted(line_breaks.matchingTokens("oo", true)) == std::vector<int32_t>({32}));
+    // A retry bans the token that opened the unusable answer. Other spellings take its place, but
+    // the sole spelling of already-typed bytes must stay, or every logit would be -infinity.
+    assert(sorted(vocabulary.matchingTokens("sched", false, 2)) == std::vector<int32_t>({1, 3, 9}));
+    assert(sorted(vocabulary.matchingTokens("schedule", false, 2)) == std::vector<int32_t>({2}));
+    assert(sorted(vocabulary.matchingTokens("schedx", false, 4)) == std::vector<int32_t>({1, 9}));
+    assert(sorted(line_breaks.matchingTokens("oo", true, 32)) == std::vector<int32_t>({32}));
+
     assert(vocabulary.matchingTokens("xyz").empty());
     assert(vocabulary.matchingTokens("").empty());
 

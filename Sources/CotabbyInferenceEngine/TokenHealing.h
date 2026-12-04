@@ -28,9 +28,14 @@ public:
     /// Returns tokens covering the complete remaining prefix, including exact replay. Falls back
     /// to shorter matching pieces only when no covering token exists (e.g. byte-fallback text).
     /// Empty/control tokens must not be indexed: they would make no progress through the prefix.
-    std::vector<int32_t> matchingTokens(std::string_view prefix, bool single_line = false) const;
+    /// `avoided` is left out only while another candidate remains: the prefix is already in the
+    /// user's document, so a banned token that is its sole spelling still has to replay it.
+    std::vector<int32_t> matchingTokens(std::string_view prefix, bool single_line = false,
+                                        int32_t avoided = -1) const;
 
 private:
+    static std::vector<int32_t> withoutAvoided(std::vector<int32_t> matches, int32_t avoided);
+
     std::vector<Entry> entries_;
 };
 

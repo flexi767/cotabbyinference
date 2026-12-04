@@ -70,9 +70,23 @@ public:
     // alive; destroy the current sequence before creating its replacement.
     int32_t createSequence(SamplingConfig config);
     void destroySequence(int32_t sequence_id);
+    // Replaces the live sequence's sampler chain while keeping its KV cache. Sampler state never
+    // depends on KV contents: decodePrompt resets it and re-accepts the prompt tokens, so a
+    // changed temperature/top-k/single-line request can reuse the cached prompt instead of
+    // destroying it. Returns false when the sequence is unknown or the chain cannot be built.
+    bool updateSampling(int32_t sequence_id, SamplingConfig config);
 
     // Tokenization (thread-safe, read-only on vocab)
     std::vector<int32_t> tokenize(const char* text, int text_length) const;
+    // Like `tokenize`, but control tokens written in the text (Gemma's "<start_of_turn>") become
+    // their special token ids. Only for prompts the caller formatted itself with
+    // `applyChatTemplate`; never for raw user text, where such markers must stay plain text.
+    std::vector<int32_t> tokenizeParsingSpecial(const char* text, int text_length) const;
+    // The loaded model's own chat template (GGUF `tokenizer.chat_template`, through llama.cpp's
+    // `llama_chat_apply_template`) applied to `messages`, ending with the assistant turn opened.
+    // `messages` is "role\0content\0role\0content\0..." in UTF-8. Returns the prompt's bytes,
+    // or empty when no model is loaded, the model has no template, or llama.cpp cannot apply it.
+    std::vector<uint8_t> applyChatTemplate(const uint8_t* messages, int length) const;
     // Plain decoded bytes for one printable token; special/unknown tokens return empty.
     std::vector<uint8_t> tokenPiece(int32_t token) const;
     // The next continuation must reproduce these already-typed bytes before adding new text.
@@ -93,6 +107,10 @@ public:
     // word: tokens whose decoded text begins with whitespace are masked for that one token, then
     // the constraint clears. Set this before `decodePrompt`, which samples the first (seed) token.
     void setForceWordContinuation(int32_t sequence_id, bool enabled);
+
+    // Masks `token` from the next seed sample only (then clears). A negative token clears it.
+    // While a prompt is healed, a token that is the only spelling of the typed bytes stays allowed.
+    void setBannedSeedToken(int32_t sequence_id, int32_t token);
 
     // Controls whether `SampleResult.logprob` is computed for this sequence. Defaults to true
     // (the historical behavior). The log-probability costs two O(vocab-size) passes per generated

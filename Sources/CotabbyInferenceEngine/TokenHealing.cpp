@@ -22,7 +22,8 @@ void TokenHealingVocabulary::clear() {
     entries_ = {};
 }
 
-std::vector<int32_t> TokenHealingVocabulary::matchingTokens(std::string_view prefix, bool single_line) const {
+std::vector<int32_t> TokenHealingVocabulary::matchingTokens(std::string_view prefix, bool single_line,
+                                                            int32_t avoided) const {
     std::vector<int32_t> matches;
     if (prefix.empty()) return matches;
 
@@ -45,7 +46,7 @@ std::vector<int32_t> TokenHealingVocabulary::matchingTokens(std::string_view pre
     // boundary instead. Exact replay remains allowed, so a completed word can end normally.
     // Ignore line-break tokens before choosing this branch: a covering token that the sampler
     // later forbids must not prevent a valid shorter spelling from being replayed.
-    if (!matches.empty()) return matches;
+    if (!matches.empty()) return withoutAvoided(std::move(matches), avoided);
 
     // Multi-token/byte-fallback text may have no covering token. Only then allow shorter pieces;
     // the next step applies this same rule to the remaining bytes. Include duplicate spellings.
@@ -54,6 +55,13 @@ std::vector<int32_t> TokenHealingVocabulary::matchingTokens(std::string_view pre
         for (auto it = lowerBound(fragment); it != entries_.end() && it->piece == fragment; ++it) {
             if (!single_line || !it->contains_line_break) matches.push_back(it->token);
         }
+    }
+    return withoutAvoided(std::move(matches), avoided);
+}
+
+std::vector<int32_t> TokenHealingVocabulary::withoutAvoided(std::vector<int32_t> matches, int32_t avoided) {
+    if (std::any_of(matches.begin(), matches.end(), [&](int32_t token) { return token != avoided; })) {
+        matches.erase(std::remove(matches.begin(), matches.end(), avoided), matches.end());
     }
     return matches;
 }
